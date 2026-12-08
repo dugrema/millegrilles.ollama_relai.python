@@ -682,7 +682,7 @@ class Processor:
                 # Use a millegrille certificate authentication
                 cert = (configuration.private_cert_path, configuration.key_path)
                 # params = {'verify': configuration.ca_path, 'cert': cert}
-                ssl_context = self.__context.ssl_context
+                ssl_context = self.__context.ssl_client_context
             elif self.__api_tls_method == 'external':
                 ssl_context = True
                 cert = None
