@@ -1,14 +1,18 @@
 import asyncio
+import binascii
 import datetime
 import logging
 import json
 
 import math
+import gzip
 import nacl
+import os
 import tempfile
 import httpx
 import openai
 import pydantic
+import zlib
 from typing import Optional, TypedDict
 
 import tiktoken
@@ -21,10 +25,13 @@ from pypdf.errors import PdfStreamError
 from millegrilles_messages.Filehost import FilehostConnection
 from millegrilles_messages.bus.PikaChannel import MilleGrillesPikaChannel
 from millegrilles_messages.bus.PikaQueue import MilleGrillesPikaQueueConsumer, RoutingKey
-from millegrilles_messages.chiffrage.DechiffrageUtils import dechiffrer_document, dechiffrer_bytes_secrete
-from millegrilles_messages.chiffrage.Mgs4 import chiffrer_document_cles, chiffrer_mgs4_bytes_secrete
+from millegrilles_messages.chiffrage.ChiffrageUtils import generer_info_chiffrage
+from millegrilles_messages.chiffrage.DechiffrageUtils import dechiffrer_bytes_secrete
+from millegrilles_messages.chiffrage.Mgs4 import CipherMgs4WithSecret, DecipherMgs4
 from millegrilles_messages.messages import Constantes
+from millegrilles_messages.messages.CleCertificat import CleCertificat
 from millegrilles_messages.messages.MessagesModule import MessageWrapper
+from millegrilles_messages.messages.cle_entree import TAILLE_CLE_SECRETE
 from millegrilles_ollama_relai.OllamaContext import OllamaContext
 from millegrilles_ollama_relai.Structs import get_property_int, get_property_text, get_property_float, SummaryText
 from millegrilles_ollama_relai.Util import conditional_convert_to_png, decode_base64_nopad, cleanup_json_output, \
@@ -36,6 +43,105 @@ CONST_JOB_SUMMARY_TEXT = 'summaryText'
 CONST_JOB_SUMMARY_IMAGE = 'summaryImage'
 CONST_CHAR_MULTIPLIER = 4.0
 CONST_SUMMARY_NUM_PREDICT = 6144
+
+
+def chiffrer_job_document(clecert: CleCertificat, doc: dict) -> dict:
+    """
+    Chiffrer un document de job pour les workers (boucle locale vers les queues de taches).
+
+    V2 (D-027): les entrees de cle sont des entrees V2 canoniques dans la map `clesV2`
+    (cle X25519 independante du certificat, OID 1.2.3.4.7), signees avec la cle Ed25519
+    de l'emetteur (keyId, domaines=[]). Remplace `Mgs4.chiffrer_document_cles` (retire de
+    la lib): l'ancien scheme (cle publique ephemere dans la map `cles`, cle derivee
+    d'Ed25519) n'est plus supporte par `DecipherMgs4.from_info`.
+    """
+    secret_key = os.urandom(TAILLE_CLE_SECRETE)
+    cipher = CipherMgs4WithSecret(secret_key)
+
+    cleartext = json.dumps(doc).encode('utf-8')
+    compression = None
+    if len(cleartext) > 200:
+        # Compress with deflate
+        compression = 'deflate'
+        cleartext = zlib.compress(cleartext)
+
+    ciphertext = cipher.update(cleartext)
+    ciphertext += cipher.finalize()
+
+    encrypted_job = {
+        'data_chiffre': multibase.encode('base64', ciphertext).decode('utf-8')[1:],
+        'nonce': multibase.encode('base64', cipher.header).decode('utf-8')[1:],
+        'format': 'mgs4',
+    }
+    if compression:
+        encrypted_job['compression'] = compression
+
+    # Entrees de cle V2 pour les destinataires (map clesV2) — l'emetteur est
+    # l'instance elle-meme (jobs de loopback vers ses propres workers).
+    info_chiffrage = generer_info_chiffrage(
+        secret_key, None, None, None, None,
+        [clecert.enveloppe],
+        sender_ed25519_privee=clecert.private_key,
+        domaines=[])
+    encrypted_job.update(info_chiffrage)
+
+    return encrypted_job
+
+
+def dechiffrer_job_document(clecert: CleCertificat, job: dict) -> dict:
+    """
+    Dechiffrer un document de job produit par `chiffrer_job_document`.
+
+    L'emetteur est l'instance elle-meme (loopback): la cle publique Ed25519 de son
+    certificat sert a la verification du keyId des entrees clesV2.
+    """
+    sender_ed25519_pub = clecert.enveloppe.certificat.public_key()
+    decipher = DecipherMgs4.from_info(clecert, job, sender_ed25519_pub)
+
+    contenu_chiffre = multibase.decode('m' + job['data_chiffre'])
+    contenu = decipher.update(contenu_chiffre)
+    contenu += decipher.finalize()
+
+    compression = job.get('compression')
+    if compression == 'deflate':
+        contenu = zlib.decompress(contenu)
+    elif compression in ('gz', 'gzip'):
+        contenu = gzip.decompress(contenu)
+
+    return json.loads(contenu)
+
+
+def chiffrer_bytes_secrete_v2(cle_secrete: bytes, cleartext) -> dict:
+    """
+    Chiffrer des octets/texte avec une cle secrete (format MGS4).
+
+    Remplace `Mgs4.chiffrer_mgs4_bytes_secrete` (retire de la lib) — meme format
+    sur le fil (EncryptedDocument: ciphertext_base64 + nonce + format + compression).
+    """
+    if isinstance(cleartext, str):
+        # Convert to bytes
+        cleartext = cleartext.encode('utf-8')
+
+    cipher = CipherMgs4WithSecret(cle_secrete)
+
+    compression = None
+    if len(cleartext) > 200:
+        # Compress with deflate
+        compression = 'deflate'
+        cleartext = zlib.compress(cleartext)
+
+    ciphertext = cipher.update(cleartext)
+    ciphertext += cipher.finalize()
+
+    cipherinfo = {
+        'ciphertext_base64': binascii.b2a_base64(ciphertext, newline=False).decode('utf-8'),
+        'nonce': binascii.b2a_base64(cipher.header, newline=False).decode('utf-8'),
+        'format': 'mgs4',
+    }
+    if compression:
+        cipherinfo['compression'] = compression
+
+    return cipherinfo
 
 
 class FileInformation(TypedDict):
@@ -421,9 +527,14 @@ class Processor:
             cle_id = cle_id or metadata.get('cle_id') or metadata.get('ref_hachage_bytes')
         cle_id = cle_id or fuuid
 
-        try:
-            key = [k for k in secret_keys if k['cle_id'] == cle_id].pop()
-        except IndexError:
+        # V2 (CleSecreteSerialisee, D-033): identification par keyId (ou valeur cle_id
+        # legacy pour les cles V1 — formats disjoints, A1)
+        key = None
+        for k in secret_keys:
+            if (k.get('keyId') or k.get('cle_id')) == cle_id:
+                key = k
+                break
+        if key is None:
             self.__logger.warning(f"Missing key for fuuid {fuuid}, canceling")
             raise JobPreparationException(tuuid, fuuid)
 
@@ -447,7 +558,9 @@ class Processor:
             pass
 
         self.__logger.debug("Lease:\n%s", lease)
-        secret_key: bytes = multibase.decode('m' + key['cle_secrete_base64'])
+        # V2 (CleSecreteSerialisee, D-033): secret_base64; fallback V1 legacy
+        secret_b64 = key.get('secret_base64') or key['cle_secrete_base64']
+        secret_key: bytes = multibase.decode('m' + secret_b64)
         decrypted_metadata = json.loads(dechiffrer_bytes_secrete(secret_key, metadata))
 
         info: FileInformation = {
@@ -469,28 +582,28 @@ class Processor:
             'image_file': image_file,
         }
 
-        # Encrypt the contents to put in a queue
+        # Encrypt the contents to put in a queue (V2 clesV2 entries — voir
+        # chiffrer_job_document; loopback vers les queues de cette instance)
         # TODO - figure out a way to encrypt for all ollama_relai instances
-        certs = [self.__context.signing_key.enveloppe]
-        encrypted_job = chiffrer_document_cles(certs, info)
+        encrypted_job = chiffrer_job_document(self.__context.signing_key, info)
 
         return encrypted_job
 
     async def __process_work_item(self, job: dict):
         self.__logger.debug("Processing work item\n%s", job)
         signing_key = self.__context.signing_key
-        fingerprint = signing_key.fingerprint
         try:
-            encrypted_key = job['cles'][fingerprint]
-        except KeyError:
-            self.__logger.error("No keys available to decrypt job, skipping")
-            return
-
-        try:
-            # Decrypt key
-            decrypted_job: FileInformation = await asyncio.to_thread(dechiffrer_document, signing_key, encrypted_key, job)
+            # Decrypt job document (V2 clesV2 entries; l'emetteur est l'instance elle-meme)
+            decrypted_job: FileInformation = await asyncio.to_thread(
+                dechiffrer_job_document, signing_key, job)
             self.__logger.debug("Decrypted job\n%s" % decrypted_job)
-        except nacl.exceptions.RuntimeError:
+        except KeyError:
+            # Pas d'entree de cle pour ce fingerprint — job destine a une autre
+            # instance (multi-instance) ou au maitre des cles. Ignorer: la location
+            # expirera et la job sera retentee.
+            self.__logger.debug("No key entry for this instance, skipping job")
+            return
+        except (nacl.exceptions.RuntimeError, ValueError):
             # Decryption didn't work, likely the job was encrypted for a different process (different key).
             # This error has nothing to do with the file encryption. The job should be retried when the file lease expires.
             self.__logger.exception(
@@ -501,7 +614,8 @@ class Processor:
 
         fuuid = decrypted_job['fuuid']
         try:
-            secret_key_str = decrypted_job['key']['cle_secrete_base64']
+            # V2 (CleSecreteSerialisee, D-033): secret_base64; fallback V1 legacy
+            secret_key_str = decrypted_job['key'].get('secret_base64') or decrypted_job['key']['cle_secrete_base64']
             # filename = decrypted_job['metadata']['nom']
 
             file_to_download, image_file_to_download = await self.__get_files_to_download(decrypted_job)
@@ -642,15 +756,16 @@ class Processor:
 
     async def __submit_summary(self, job: FileInformation, summary: SummaryText):
         key = job['key']
-        secret_key: bytes = decode_base64_nopad(key['cle_secrete_base64'])
-        key_id = key['cle_id']
+        # V2 (CleSecreteSerialisee, D-033): secret_base64/keyId; fallback V1 legacy
+        secret_key: bytes = decode_base64_nopad(key.get('secret_base64') or key['cle_secrete_base64'])
+        key_id = key.get('keyId') or key.get('cle_id')
         cleartext_summary = json.dumps({"comment": f"{summary.title}\n\n{summary.summary}"})
-        cipher, encrypted_summary = chiffrer_mgs4_bytes_secrete(secret_key, cleartext_summary)
+        encrypted_summary = chiffrer_bytes_secrete_v2(secret_key, cleartext_summary)
         encrypted_summary['cle_id'] = key_id
 
         if summary.labels:
             cleartext_tags = json.dumps({"tags": summary.labels})
-            cipher, encrypted_tags = chiffrer_mgs4_bytes_secrete(secret_key, cleartext_tags)
+            encrypted_tags = chiffrer_bytes_secrete_v2(secret_key, cleartext_tags)
             encrypted_tags['cle_id'] = key_id
         else:
             encrypted_tags = None

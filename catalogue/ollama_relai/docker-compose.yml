@@ -16,6 +16,7 @@ services:
       - MQ_HOSTNAME=${MQ_HOSTNAME:-mq}
       - MQ_PORT=${MQ_PORT:-5673}
       - KEY_PATH=/run/secrets/key_cert.pem
+      - XKEY_PATH=/run/secrets/xkey.pem
       - CA_PATH=/run/secrets/millegrille.pem
       - MG_REDIS_HOST=redis
       - MG_REDIS_PORT=6379
@@ -36,6 +37,8 @@ services:
     secrets:
       - source: ollama_relai
         target: key_cert.pem
+      - source: ollama_relai_xkey
+        target: xkey.pem
       - source: passwd_redis
         target: passwd.redis.txt
     networks:
@@ -53,5 +56,7 @@ configs:
 secrets:
   ollama_relai:
     file: ${MILLEGRILLES_ROOT}/secrets/ollama_relai.pem
+  ollama_relai_xkey:
+    file: ${MILLEGRILLES_ROOT}/secrets/ollama_relai.xkey.pem
   passwd_redis:
     file: ${MILLEGRILLES_ROOT}/secrets/redis.txt

@@ -71,4 +71,7 @@ class OllamaConfiguration(MilleGrillesBusConfiguration):
         args = _parse_command_line()
         config.parse_config()
         config.__set_args(args)
+        # Charge les certificats (et la cle X25519 separee V2) des le depart — echec
+        # franc si la cle est absente, avant la connexion au bus.
+        config.reload(fail_fast=True)
         return config
