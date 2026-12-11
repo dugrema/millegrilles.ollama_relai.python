@@ -2,7 +2,7 @@
 
 # --- Configuration ---
 # Defaults that can be overridden via command line (e.g., make build VERSION=2027.0)
-VERSION ?= 2026.7
+VERSION ?= 2026.8
 BUILD_NUMBER ?= 1
 VERSION_FULL ?= $(VERSION).$(BUILD_NUMBER)
 ARCHIVE_NAME ?= ollama_relai_python

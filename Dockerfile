@@ -34,11 +34,12 @@ RUN pip3 install --no-cache-dir -r $BUILD_FOLDER/requirements.txt
 # Final stage
 FROM stage2
 
-ARG VBUILD=2026.7.0
+ARG VBUILD=2026.8.0
 ARG PIP_INDEX_URL=https://pypi.org/simple/
 ARG PIP_TRUSTED_HOST=pypi.org
 
 ENV KEY_PATH=/run/secrets/key_cert.pem \
+    XKEY_PATH=/run/secrets/xkey.pem \
     CA_PATH=/run/secrets/pki.millegrille.cert \
     MQ_HOSTNAME=mq \
     MQ_PORT=5673 \
