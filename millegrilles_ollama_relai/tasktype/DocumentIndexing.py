@@ -475,6 +475,9 @@ class Processor:
 
         parsed = response.parsed
         if parsed['ok'] is not True:
+            if parsed.get('code') == 404:
+                self.__logger.debug("No files available")
+                return
             self.__logger.warning("Error retrieving batch of files: %s" % parsed)
         elif parsed.get('code') == 1:
             self.__logger.debug(f"No more files to process for {CONST_ACTION_SUMMARY} on filehost_id {filehost_id}")
