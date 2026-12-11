@@ -662,7 +662,9 @@ class Processor:
                 self.__logger.exception(
                     f"Error during decryption of files for fuuid {fuuid}, also missing tuuid, unable to cancel")
         except (openai.APIConnectionError, openai.InternalServerError) as e:
-            self.__logger.warning("API error: %s", e)
+            self.__logger.warning("OpenAI API error, disabling work queue on MQ: %s", e)
+            if self.__logger.isEnabledFor(logging.DEBUG):
+                self.__logger.exception("OpenAI API full error")
             # This is a connection error, link is down
             await self.__disable_work()
         except openai.BadRequestError as e:
